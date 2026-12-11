@@ -3,6 +3,12 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
+  # Once a day, so a link button that was hidden comes back by itself when its
+  # target answers again (and a newly dead one goes). 11:17 UTC is early morning
+  # in Chicago. GitHub switches a schedule off after 60 days without a commit;
+  # "Run workflow" on the Actions tab does the same job by hand.
+  schedule:
+    - cron: '17 11 * * *'
   workflow_dispatch:
 
 permissions:
@@ -22,6 +28,11 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      # Edits the checked-out copy only; index.html in the repo keeps every
+      # button. If this step fails the page is published as it is in the repo.
+      - name: Hide link buttons whose target is down
+        continue-on-error: true
+        run: node scripts/hide-dead-links.mjs index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
