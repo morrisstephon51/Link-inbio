@@ -15,6 +15,9 @@
 // sites send to machines, and a timeout or a network error says nothing about
 // what a visitor would see. Redirects are not followed.
 //
+// A button inside an HTML comment is not on the page: it is not asked and not
+// touched.
+//
 // Usage: node scripts/hide-dead-links.mjs index.html [--dry-run]
 
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -32,18 +35,40 @@ const ANCHOR = new RegExp(`<a\\b${ATTRS}>[\\s\\S]*?</a>`, 'gi');
 // at an outer <div> and swallowing the first heading inside it.
 const DIV = new RegExp(`<div\\b${ATTRS}>([^<]*)</div>`, 'gi');
 
+// Text a browser does not read as tags: comments, and what sits inside <script>
+// and <style>. A button the owner has commented out is not on the page, and a
+// note written inside a comment would end that comment early and print its
+// tail as text. Blanked with spaces, so every position still fits the page.
+// A comment that is never closed runs to the end, as it does in a browser.
+const NOT_TAGS = new RegExp(
+  `<!--(?:-?>|[\\s\\S]*?(?:--!?>|$))|<(script|style)\\b${ATTRS}>[\\s\\S]*?</\\1\\b[^>]*>`, 'gi');
+const tagsOnly = (html) => html.replace(NOT_TAGS, (m) => ' '.repeat(m.length));
+
+// "&amp;" is how "&" is spelled inside an attribute. The browser opens the
+// address with a plain "&", so that is the address to ask. Covers the five
+// basic names and the numeric forms; anything else is left as written.
+const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+const decodeRefs = (s) => s.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));/g, (whole, dec, hex, name) => {
+  if (name) return NAMED[name];
+  const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+  const usable = code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+  return usable ? String.fromCodePoint(code) : whole;
+});
+
 function attr(attrs, name) {
   const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(attrs);
   return m ? (m[1] ?? m[2]) : undefined;
 }
 const hasClass = (attrs, cls) => (attr(attrs, 'class') ?? '').split(/\s+/).includes(cls);
 
-/** Every <a class="link-btn"> on the page, in order. */
+/** Every <a class="link-btn"> on the page, in order. `href` is the address a browser would open. */
 export function findButtons(html) {
   const out = [];
-  for (const m of html.matchAll(ANCHOR)) {
-    if (!hasClass(m[1], 'link-btn')) continue;
-    const href = attr(m[1], 'href') ?? '';
+  for (const m of tagsOnly(html).matchAll(ANCHOR)) {
+    // The attributes as written in the page ("<a" is two characters).
+    const attrs = html.slice(m.index + 2, m.index + 2 + m[1].length);
+    if (!hasClass(attrs, 'link-btn')) continue;
+    const href = decodeRefs(attr(attrs, 'href') ?? '');
     out.push({ start: m.index, end: m.index + m[0].length, href, external: /^https?:\/\//i.test(href) });
   }
   return out;
@@ -51,7 +76,7 @@ export function findButtons(html) {
 
 function findLabels(html) {
   const out = [];
-  for (const m of html.matchAll(DIV)) {
+  for (const m of tagsOnly(html).matchAll(DIV)) {
     if (!hasClass(m[1], 'section-label')) continue;
     out.push({ start: m.index, end: m.index + m[0].length, text: m[2].trim() });
   }

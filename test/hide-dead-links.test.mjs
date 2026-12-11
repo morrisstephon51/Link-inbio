@@ -8,9 +8,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -48,6 +48,10 @@ test.before(async () => {
     }
     if (req.url === '/to-dead') { res.writeHead(302, { location: '/s/402' }); return res.end(); }
     if (req.url === '/slow') return; // never answers
+    // Two routes that tell "&" from "&amp;": each has one answer for the exact
+    // address and the opposite answer for anything else.
+    if (req.url.startsWith('/q?')) { res.writeHead(req.url === '/q?a=1&b=2' ? 200 : 404); return res.end(); }
+    if (req.url.startsWith('/paused?')) { res.writeHead(req.url === '/paused?a=1&b=2' ? 402 : 200); return res.end(); }
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<p>ok</p>');
   });
@@ -78,6 +82,53 @@ test('finds a button whatever the attribute order or quote style', () => {
     `<a class="link-btn-ish" href="https://d.example/">not a button either</a>`,
   );
   assert.deepEqual(findButtons(html).map((b) => b.href), ['https://a.example/x', 'https://b.example/']);
+});
+
+test('a button inside an HTML comment is not a button', () => {
+  const html = page(
+    `<!-- ${btn('https://off.example/', 'Switched off')} -->`,
+    btn('https://a.example/'),
+    `<!-- <a class="link-btn" href="https://half.example/"> an opening tag and no closing one -->`,
+    btn('https://b.example/'),
+    `<!-- one --> ${btn('https://c.example/')} <!-- two -->`,
+  );
+  assert.deepEqual(findButtons(html).map((b) => b.href), ['https://a.example/', 'https://b.example/', 'https://c.example/']);
+  // The odd ways a comment can end.
+  const found = (s) => findButtons(page(s)).map((b) => b.href);
+  const a = btn('https://a.example/');
+  assert.deepEqual(found(`<!-->${a}<!-- x -->`), ['https://a.example/'], '"<!-->" is a whole, empty comment');
+  assert.deepEqual(found(`<!--->${a}<!-- x -->`), ['https://a.example/'], 'so is "<!--->"');
+  assert.deepEqual(found(`<!-- x --!>${a}<!-- y -->`), ['https://a.example/'], '"--!>" ends a comment too');
+  assert.deepEqual(found(`${a}<!-- never closed ${btn('https://b.example/')}`), ['https://a.example/'], 'an unclosed comment runs to the end of the page');
+  // Comment-like text inside an address is part of the address.
+  assert.deepEqual(found(btn('https://a.example/?q=<!--x-->')), ['https://a.example/?q=<!--x-->']);
+});
+
+test('script and style text is not read as tags', () => {
+  const html = [
+    '<head><style>/* <a class="link-btn" href="https://css.example/">x</a> */</style></head><body>',
+    '<script>for (let i = 0; i<a.length; i++) { /* > */ }</script>',
+    `<div class="links">${btn('https://first.example/')}${btn('https://second.example/')}</div>`,
+    `<script>const s = '<a class="link-btn" href="https://js.example/">x</a>';</script></body>`,
+  ].join('\n');
+  assert.deepEqual(findButtons(html).map((b) => b.href), ['https://first.example/', 'https://second.example/']);
+  // Tag names in capitals, and a style block that mentions the other closing tag.
+  const found = (s) => findButtons(page(s)).map((b) => b.href);
+  const a = btn('https://a.example/');
+  assert.deepEqual(found(`<SCRIPT>'${btn('https://js.example/')}'</SCRIPT>${a}`), ['https://a.example/']);
+  assert.deepEqual(found(`<style>/* </script> ${btn('https://css.example/')} */</style>${a}`), ['https://a.example/']);
+});
+
+test('the address of a button is the one a browser opens: &amp; is one &', () => {
+  const hrefs = (...h) => findButtons(page(...h.map((x) => btn(x)))).map((b) => b.href);
+  assert.deepEqual(hrefs('https://a.example/?x=1&amp;y=2'), ['https://a.example/?x=1&y=2']);
+  assert.deepEqual(hrefs('https://a.example/?x=1&#38;y=2&#x26;z=3&#X26;w=4'), ['https://a.example/?x=1&y=2&z=3&w=4']);
+  assert.deepEqual(hrefs('https://a.example/?q=&quot;hi&quot;&amp;r=&lt;&gt;&apos;'), [`https://a.example/?q="hi"&r=<>'`]);
+  assert.deepEqual(hrefs('https://a.example/?x=&amp;amp;'), ['https://a.example/?x=&amp;'], 'decoded once, not twice');
+  // Not character references: left exactly as written.
+  for (const plain of ['https://a.example/?x=1&y=2', 'https://a.example/?a=1&region=us&amp=2', 'https://a.example/?a=1&bogus;b', 'https://a.example/?n=&#;&#x;&#0;&#xD800;&#x110000;']) {
+    assert.deepEqual(hrefs(plain), [plain]);
+  }
 });
 
 // ---- the rule --------------------------------------------------------------
@@ -205,6 +256,52 @@ test('a link with two dashes or an angle bracket cannot break out of the note le
   assert.deepEqual(findButtons(out).map((b) => b.href), ['https://up.example/']);
 });
 
+// What a browser shows once comments are gone. A browser ends a comment at the
+// first "-->", so a note written inside a comment leaves its tail on the page.
+const shown = (html) => html.replace(/<!--[\s\S]*?-->/g, '');
+
+test('a commented-out button whose link is down is left alone and never asked', async () => {
+  const off = `<!-- ${btn('https://down.example/off', 'Switched off')} -->`;
+  const html = page(label('One'), off, btn('https://down.example/live', 'Live'), btn('https://up.example/'));
+  const calls = [];
+  const { html: out } = await hideDeadLinks(html, {
+    probeImpl: async (u) => { calls.push(u); return { status: u.includes('down') ? 402 : 200 }; },
+  });
+  assert.deepEqual(calls, ['https://down.example/live', 'https://up.example/']);
+  assert.ok(out.includes(off), 'the commented-out button is byte for byte as the owner left it');
+  assert.ok(!out.includes('Live'));
+  assert.ok(!shown(out).includes('-->'), 'no comment tail is printed on the page');
+  assert.ok(!shown(out).includes('<!--'));
+  assert.equal(shown(out).replace(/\s+/g, ''), shown(html.replace(btn('https://down.example/live', 'Live'), '')).replace(/\s+/g, ''),
+    'the visible page is the original minus the one live button that is down');
+});
+
+test('a commented-out heading is not a heading', () => {
+  const oldHeading = `<!-- ${label('Old section')} -->`;
+  const html = page(label('Real'), btn('https://up.example/'), oldHeading, btn('https://down.example/'));
+  const out = applyVerdicts(html, new Map([['https://down.example/', { dead: true, status: 402 }]]));
+  assert.ok(out.includes(oldHeading));
+  assert.ok(out.includes(label('Real')), 'Real still has a live button: the commented-out heading does not split the section');
+  assert.ok(!shown(out).includes('-->'));
+  // And the other way round: with the only live button under it down, Real goes.
+  const all = applyVerdicts(html, new Map([['https://down.example/', { dead: true, status: 402 }], ['https://up.example/', { dead: true, status: 404 }]]));
+  assert.ok(!shown(all).includes('Real'));
+  assert.ok(all.includes(oldHeading));
+  assert.ok(!shown(all).includes('-->'));
+});
+
+test('a button with &amp; in its link is asked at the real address and hidden by it', async () => {
+  const calls = [];
+  const html = page(label('One'), btn('https://x.example/p?a=1&amp;b=2', 'Amp'), btn('https://x.example/p?a=1&#38;b=2', 'Numeric'), btn('https://up.example/'));
+  const { html: out, report } = await hideDeadLinks(html, {
+    probeImpl: async (u) => { calls.push(u); return { status: u.includes('x.example') ? 402 : 200 }; },
+  });
+  assert.deepEqual(calls, ['https://x.example/p?a=1&b=2', 'https://up.example/'], 'two spellings of one address are asked once');
+  assert.deepEqual(findButtons(out).map((b) => b.href), ['https://up.example/']);
+  assert.ok(out.includes('<!-- hidden by scripts/hide-dead-links.mjs: 402 https://x.example/p?a=1&b=2 -->'));
+  assert.equal(report.length, 2);
+});
+
 test('the same link on two buttons is asked once and both follow the answer', async () => {
   const calls = [];
   const html = page(label('One'), btn('https://twice.example/'), btn('https://twice.example/'), btn('resume.html'), btn('mailto:a@b.example'));
@@ -279,6 +376,34 @@ test('command: --dry-run prints the same verdicts and leaves the file alone', as
   assert.equal(readFileSync(file, 'utf8'), html);
 });
 
+test('command: a link written with &amp; is asked the way a browser asks it', async (t) => {
+  // /q answers 200 only at the exact address, /paused answers 402 only at the exact address.
+  const html = page(label('One'), btn(`${base}/q?a=1&amp;b=2`, 'Works'), btn(`${base}/paused?a=1&amp;b=2`, 'Paused'));
+  const { dir, file } = tempPage(html);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  hits.length = 0;
+  const r = await run(file);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([...hits].sort(), ['/paused?a=1&b=2', '/q?a=1&b=2']);
+  const out = readFileSync(file, 'utf8');
+  assert.ok(out.includes('Works'), 'a working link is not hidden because of how it is spelled');
+  assert.ok(!out.includes('Paused'), 'a paused one is not kept because of how it is spelled');
+  assert.match(r.stdout, /1 of 2 outside links hidden/);
+});
+
+test('command: a commented-out button that is down does not put text on the page', async (t) => {
+  const off = `<!-- ${btn(`${base}/s/402`, 'Switched off')} -->`;
+  const html = page(label('One'), off, btn(`${base}/ok`, 'Fine'));
+  const { dir, file } = tempPage(html);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  hits.length = 0;
+  const r = await run(file);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(file, 'utf8'), html, 'nothing to hide: the file is not touched');
+  assert.deepEqual(hits, ['/ok'], 'the commented-out link is not asked');
+  assert.match(r.stdout, /0 of 1 outside links hidden/);
+});
+
 test('command: a missing file or no file exits non-zero and writes nothing', async (t) => {
   const { dir } = tempPage('x');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -333,7 +458,45 @@ test('the deploy workflow runs the step before the upload, daily, and cannot be 
   assert.ok(checkout < step && step < upload, 'after checkout, before the upload');
   const block = yml.slice(yml.lastIndexOf('\n      - ', step), step);
   assert.match(block, /continue-on-error: true/, 'a failure here must not stop the deploy');
+  // The whole step, to the start of the next one: an "if:" can sit after "run:".
+  const next = yml.indexOf('\n      - ', step);
+  const whole = yml.slice(yml.lastIndexOf('\n      - ', step), next === -1 ? yml.length : next);
+  assert.doesNotMatch(whole, /^\s*(?:- )?if\s*:/m, 'the step has no condition: an "if: false" would switch it off quietly');
   assert.match(yml, /\n  schedule:\n\s+- cron: '[^']+'/, 'runs on a schedule so the page heals by itself');
   assert.match(yml, /\n  push:\n\s+branches: \[main\]/);
   assert.match(yml, /\n  workflow_dispatch:/);
+});
+
+// ---- the command that runs these tests -------------------------------------
+// The "test" line from package.json, run in a throwaway folder that holds one
+// test of each kind. A line that names one extension (test/*.test.mjs) passes
+// while a .ts test next to it never runs; "node --test test/" runs nothing on
+// Node 22 and 24 (Cannot find module). Checked on 18, 20, 22, 24 and 26.
+test('npm test runs every test file in test/ and nothing else', { skip: process.platform === 'win32' }, async (t) => {
+  const { scripts } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const dir = mkdtempSync(join(tmpdir(), 'npm-test-line-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'test'));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  writeFileSync(join(dir, 'test', 'one.test.mjs'), "import test from 'node:test';\ntest('ran-the-mjs-one', () => {});\n");
+  writeFileSync(join(dir, 'test', 'helper.mjs'), "throw new Error('a helper is not a test');\n");
+  // Node reads .ts by itself from 22.18 on; older ones cannot run such a test at all.
+  const readsTs = Boolean(process.features.typescript);
+  if (readsTs) {
+    writeFileSync(join(dir, 'test', 'two.test.ts'), "import test from 'node:test';\nconst n: number = 1;\ntest('ran-the-ts-one', () => {});\n");
+  }
+  const env = { ...process.env, PATH: dirname(process.execPath) + delimiter + process.env.PATH };
+  delete env.NODE_TEST_CONTEXT; // or the inner run thinks it is a child of this one and prints nothing
+  const r = await new Promise((resolve, reject) => {
+    const child = spawn('sh', ['-c', scripts.test], { cwd: dir, env });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, out }));
+  });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /ran-the-mjs-one/);
+  if (readsTs) assert.match(r.out, /ran-the-ts-one/, 'a .ts test in test/ is run too');
+  assert.match(r.out, new RegExp(`^(?:#|ℹ) tests ${readsTs ? 2 : 1}$`, 'm'), 'the helper file is not run as a test');
 });
