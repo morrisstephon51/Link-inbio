@@ -1,0 +1,25 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # No setup-node on purpose: the deploy job runs the script on the Node
+      # that ships with the runner, so the tests run on that one too.
+      - run: node --version
+      - run: npm test
+      # What the deploy step would hide if it ran now, asked from a GitHub
+      # runner. Changes nothing. Depends on the outside world, so it cannot
+      # fail the job.
+      - name: Dry run against the real links
+        continue-on-error: true
+        run: node scripts/hide-dead-links.mjs index.html --dry-run
